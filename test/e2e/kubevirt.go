@@ -493,6 +493,7 @@ var _ = Describe("Kubevirt Virtual Machines", feature.VirtualMachineSupport, fun
 				}
 
 				By(fmt.Sprintf("check iperf3 connectivity for %s: %s", address, stage))
+
 				output, err = execFn(fmt.Sprintf("iperf3 -c %s -p %d", address, port))
 				if err != nil {
 					return fmt.Errorf("failed checking iperf3 connectivity %s: %w", output, err)
@@ -1205,6 +1206,26 @@ config:
 			return ips, nil
 		}
 
+		// asHostCIDRs returns the single-address CIDR for the address in each
+		// CIDR, e.g. fd10::1/52 -> fd10::1/128. Localnet IPAM excludes every
+		// address contained in ExcludeSubnets, so a subnet CIDR would exclude
+		// the whole subnet instead of just its gateway address.
+		asHostCIDRs = func(cidrs []string) []udnv1.CIDR {
+			out := make([]udnv1.CIDR, 0, len(cidrs))
+			for _, cidr := range cidrs {
+				ip, _, err := net.ParseCIDR(cidr)
+				if err != nil {
+					panic(fmt.Sprintf("asHostCIDRs: invalid CIDR %q: %v", cidr, err))
+				}
+				bits := 128
+				if ip.To4() != nil {
+					bits = 32
+				}
+				out = append(out, udnv1.CIDR(fmt.Sprintf("%s/%d", ip, bits)))
+			}
+			return out
+		}
+
 		createIperfServerPods = func(nodes []corev1.Node, udnName string, role udnv1.NetworkRole, staticSubnets []string) ([]*corev1.Pod, error) {
 			var pods []*corev1.Pod
 			for i, node := range nodes {
@@ -1448,6 +1469,7 @@ config:
 			vmi                     *kubevirtv1.VirtualMachineInstance
 			cidrIPv4, cidrIPv6      string
 			staticIPv4, staticIPv6  string
+			gatewayIPs              []string
 			staticMAC               = "02:00:00:00:00:01"
 			externalMACVRFContainer = infraapi.ExternalContainer{
 				CmdArgs: []string{"sleep", "infinity"},
@@ -1517,6 +1539,21 @@ write_files:
 							NetworkName: cudn.Name,
 						},
 					}, userData, networkDataIPv4)
+					createVirtualMachine(vm)
+					return vm.Name
+				},
+			}
+
+			virtualMachineWithL2Bridge = resourceCommand{
+				description: "VirtualMachine with multus and l2bridge",
+				cmd: func() string {
+					vm = fedoraWithTestToolingVM(nil /*labels*/, nil /*annotations*/, nil /*nodeSelector*/, kubevirtv1.NetworkSource{
+						Multus: &kubevirtv1.MultusNetwork{
+							NetworkName: cudn.Name,
+						},
+					}, userDataWithIperfServer, networkDataDualStack)
+					vm.Spec.Template.Spec.Domain.Devices.Interfaces[0].Bridge = nil
+					vm.Spec.Template.Spec.Domain.Devices.Interfaces[0].Binding = &kubevirtv1.PluginBinding{Name: "l2bridge"}
 					createVirtualMachine(vm)
 					return vm.Name
 				},
@@ -1615,14 +1652,14 @@ write_files:
 		}
 		var (
 			containerNetwork = func(td testData) (infraapi.Network, error) {
-				if td.ingress == "routed" {
+				if td.ingress == "routed" || td.topology == udnv1.NetworkTopologyLocalnet {
 					return infraprovider.Get().GetNetwork(bgpExternalNetworkName)
 				}
 				return infraprovider.Get().PrimaryNetwork()
 			}
 			exposeVMIperfServer = func(td testData, vmi *kubevirtv1.VirtualMachineInstance, vmiAddresses []string) ([]string, int32) {
 				GinkgoHelper()
-				if td.ingress == "routed" {
+				if td.ingress == "routed" || td.topology == udnv1.NetworkTopologyLocalnet {
 					return vmiAddresses, iperf3DefaultPort
 				}
 				step := by(vmi.Name, "Expose VM iperf server as a service")
@@ -1662,6 +1699,8 @@ write_files:
 			cidrIPv4, cidrIPv6 = bgpAlloc.UDNSubnet, bgpAlloc.UDNSubnet6
 			staticIPv4 = subnetOffsetIP(cidrIPv4, 101)
 			staticIPv6 = subnetOffsetIP(cidrIPv6, 101)
+			gatewayIPs, err = nextIPs(1, []string{cidrIPv4, cidrIPv6})
+			Expect(err).ToNot(HaveOccurred())
 			dualCIDRs := filterDualStackCIDRs(fr.ClientSet, []udnv1.CIDR{udnv1.CIDR(cidrIPv4), udnv1.CIDR(cidrIPv6)})
 			cudn, networkName = kubevirt.GenerateCUDN(namespace, "net1", td.topology, td.role, dualCIDRs)
 
@@ -1749,6 +1788,44 @@ write_files:
 			if td.topology == udnv1.NetworkTopologyLocalnet {
 				By("setting up the localnet underlay")
 				Expect(providerCtx.SetupUnderlay(fr, infraapi.Underlay{LogicalNetworkName: networkName})).To(Succeed())
+
+				underlayNetwork, err := infraprovider.Get().GetNetwork("underlay")
+				Expect(err).ToNot(HaveOccurred())
+				frrUnderlayInterface, err := providerCtx.AttachNetwork(underlayNetwork, "frr")
+				Expect(err).ToNot(HaveOccurred())
+				DeferCleanup(func() {
+					providerCtx.DetachNetwork(underlayNetwork, "frr")
+				})
+				output, err := infraprovider.Get().ExecExternalContainerCommand(infraapi.ExternalContainer{
+					Name: "frr",
+				}, []string{"bash", "-c", fmt.Sprintf(`
+set -e
+sysctl -w net.ipv6.conf.%[1]s.disable_ipv6=0
+ip link set dev %[1]s up
+ip a add %[2]s dev %[1]s
+ip a add %[3]s dev %[1]s
+vtysh \
+  -c "configure terminal" \
+  -c "interface %[1]s" \
+  -c "no ipv6 nd suppress-ra" \
+  -c "ipv6 nd managed-config-flag" \
+  -c "ipv6 nd ra-interval 10" \
+  -c "ipv6 nd ra-lifetime 1800" \
+  -c "ipv6 nd prefix %[4]s no-autoconfig" \
+  -c "end"
+ip a show dev %[1]s
+vtysh -c "show ipv6 nd ra-interfaces"
+`,
+					frrUnderlayInterface.InfName, gatewayIPs[0], gatewayIPs[1], cidrIPv6)})
+				Expect(err).ToNot(HaveOccurred(), output)
+				Expect(err).ToNot(HaveOccurred(), output)
+				gatewayIPv4, _, _ := strings.Cut(gatewayIPs[0], "/")
+				gatewayIPv4 += "/32"
+				gatewayIPv6, _, _ := strings.Cut(gatewayIPs[1], "/")
+				gatewayIPv6 += "/128"
+				cudn.Spec.Network.Localnet.ExcludeSubnets = filterDualStackCIDRs(fr.ClientSet,
+					asHostCIDRs([]string{gatewayIPv4, gatewayIPv6}))
+
 			}
 			createCUDN(ctx, cudn)
 
@@ -1785,7 +1862,7 @@ write_files:
 			iperfServerTestPods, err = createIperfServerPods(selectedNodes, cudn.Name, td.role, []string{})
 			Expect(err).NotTo(HaveOccurred())
 
-			if td.role == udnv1.NetworkRolePrimary && td.evpn == nil {
+			if (td.role == udnv1.NetworkRolePrimary || td.topology == udnv1.NetworkTopologyLocalnet) && td.evpn == nil {
 				externalContainerName := namespace + "-iperf"
 				externalContainerPort := infraprovider.Get().GetExternalContainerPort()
 				externalContainer = infraapi.ExternalContainer{
@@ -1795,7 +1872,7 @@ write_files:
 					ExtPort: externalContainerPort,
 				}
 				providerNetwork, err := containerNetwork(td)
-				Expect(err).ShouldNot(HaveOccurred(), "primary network must be available to attach containers")
+				Expect(err).ShouldNot(HaveOccurred(), "network must be available to attach containers")
 				externalContainer.Network = providerNetwork
 				externalContainer, err = providerCtx.CreateExternalContainer(externalContainer)
 				Expect(err).ShouldNot(HaveOccurred(), "creation of external container is test dependency")
@@ -1817,7 +1894,7 @@ write_files:
 				externalContainerIPs = append(externalContainerIPs, externalContainer.IPv6)
 			}
 
-			if td.ingress == "routed" && td.evpn == nil {
+			if td.topology == udnv1.NetworkTopologyLocalnet || (td.ingress == "routed" && td.evpn == nil) {
 				// pre=created test dependency and therefore we dont delete
 				frrExternalContainer := infraapi.ExternalContainer{Name: routerContainerName}
 				frrNetwork, err := containerNetwork(td)
@@ -1859,7 +1936,7 @@ ip route add %[3]s via %[4]s
 			// secondaries, expect IPv4 only (1 address).
 			step = by(vmi.Name, "Wait for addresses at the virtual machine")
 			expectedNumberOfAddresses := len(dualCIDRs)
-			if td.role != udnv1.NetworkRolePrimary {
+			if td.role != udnv1.NetworkRolePrimary && td.topology != udnv1.NetworkTopologyLocalnet {
 				expectedNumberOfAddresses = 1
 			}
 			expectedAddreses := virtualMachineAddressesFromStatus(vmi, expectedNumberOfAddresses)
@@ -1877,7 +1954,7 @@ ip route add %[3]s via %[4]s
 
 			// IPv6 is not support for secondaries with IPAM so guest will
 			// have only ipv4.
-			if td.role != udnv1.NetworkRolePrimary {
+			if td.role != udnv1.NetworkRolePrimary && td.topology != udnv1.NetworkTopologyLocalnet {
 				expectedAddresesAtGuest, err = util.MatchAllIPStringFamily(false /*ipv4*/, expectedAddreses)
 				Expect(err).NotTo(HaveOccurred())
 				testPodsIPs = filterOutIPv6(testPodsIPs)
@@ -1894,7 +1971,7 @@ ip route add %[3]s via %[4]s
 			Expect(startEastWestIperfTraffic(vmi, testPodsIPs, step)).To(Succeed(), step)
 			checkEastWestIperfTraffic(vmi, testPodsIPs, step)
 
-			if td.role == udnv1.NetworkRolePrimary {
+			if td.role == udnv1.NetworkRolePrimary || td.topology == udnv1.NetworkTopologyLocalnet {
 				output, err := virtClient.RunCommand(vmi, "/tmp/iperf-server.sh", time.Minute)
 				Expect(err).NotTo(HaveOccurred(), step+": "+output)
 
@@ -1942,7 +2019,7 @@ ip route add %[3]s via %[4]s
 			if td.test.description == restart.description {
 				// At restart we need re-connect
 				Expect(startEastWestIperfTraffic(vmi, testPodsIPs, step)).To(Succeed(), step)
-				if td.role == udnv1.NetworkRolePrimary {
+				if td.role == udnv1.NetworkRolePrimary || td.topology == udnv1.NetworkTopologyLocalnet {
 					output, err := virtClient.RunCommand(vmi, "/tmp/iperf-server.sh", time.Minute)
 					Expect(err).NotTo(HaveOccurred(), step+": "+output)
 					Expect(startNorthSouthIngressIperfTraffic(externalContainer, serverIPs, serverPort, step)).To(Succeed())
@@ -1952,7 +2029,7 @@ ip route add %[3]s via %[4]s
 				}
 			}
 			checkEastWestIperfTraffic(vmi, testPodsIPs, step)
-			if td.role == udnv1.NetworkRolePrimary {
+			if td.role == udnv1.NetworkRolePrimary || td.topology == udnv1.NetworkTopologyLocalnet {
 				step = by(vmi.Name, fmt.Sprintf("Check north/south traffic after %s %s", td.resource.description, td.test.description))
 				checkNorthSouthIngressIperfTraffic(externalContainer, serverIPs, serverPort, 2*time.Second, step)
 				checkNorthSouthEgressICMPTraffic(vmi, externalContainerIPs, step)
@@ -2057,6 +2134,11 @@ ip route add %[3]s via %[4]s
 			}),
 			Entry(nil, testData{
 				resource: virtualMachineInstance,
+				test:     liveMigrate,
+				topology: udnv1.NetworkTopologyLocalnet,
+			}),
+			FEntry(nil, testData{
+				resource: virtualMachineWithL2Bridge,
 				test:     liveMigrate,
 				topology: udnv1.NetworkTopologyLocalnet,
 			}),
