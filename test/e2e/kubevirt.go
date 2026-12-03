@@ -1820,11 +1820,12 @@ vtysh -c "show ipv6 nd ra-interfaces"
 				Expect(err).ToNot(HaveOccurred(), output)
 				Expect(err).ToNot(HaveOccurred(), output)
 				gatewayIPv4, _, _ := strings.Cut(gatewayIPs[0], "/")
-				gatewayIPv4 += "/32"
+				gatewayIPv4CIDR := gatewayIPv4 + "/32"
 				gatewayIPv6, _, _ := strings.Cut(gatewayIPs[1], "/")
-				gatewayIPv6 += "/128"
+				gatewayIPv6CIDR := gatewayIPv6 + "/128"
 				cudn.Spec.Network.Localnet.ExcludeSubnets = filterDualStackCIDRs(fr.ClientSet,
-					asHostCIDRs([]string{gatewayIPv4, gatewayIPv6}))
+					asHostCIDRs([]string{gatewayIPv4CIDR, gatewayIPv6CIDR}))
+				cudn.Spec.Network.Localnet.DefaultGatewayIPs = []udnv1.IP{udnv1.IP(gatewayIPv4)}
 
 			}
 			createCUDN(ctx, cudn)

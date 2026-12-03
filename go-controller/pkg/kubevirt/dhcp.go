@@ -6,6 +6,7 @@ package kubevirt
 import (
 	"fmt"
 	"net"
+	"strings"
 
 	corev1 "k8s.io/api/core/v1"
 	ktypes "k8s.io/apimachinery/pkg/types"
@@ -52,6 +53,15 @@ func WithIPv4MTU(mtu int) func(*dhcpConfigs) {
 	}
 }
 
+func WithIPv4NTP(ntp string) func(*dhcpConfigs) {
+	return func(configs *dhcpConfigs) {
+		if configs.V4 == nil {
+			return
+		}
+		configs.V4.Options["ntp_server"] = ntp
+	}
+}
+
 // WithIPv4DNSServer configures the IPv4 DNS server DHCP option.
 func WithIPv4DNSServer(dnsServer string) func(*dhcpConfigs) {
 	return func(configs *dhcpConfigs) {
@@ -75,6 +85,35 @@ func WithIPv6DNSServer(dnsServer string) func(*dhcpConfigs) {
 			return
 		}
 		configs.V6.Options["dns_server"] = dnsServer
+	}
+}
+
+func WithIPv4DomainSearch(domainSearch string) func(*dhcpConfigs) {
+	return func(configs *dhcpConfigs) {
+		if configs.V4 == nil {
+			return
+		}
+		configs.V4.Options["domain_search_list"] = domainSearch
+	}
+}
+
+func WithIPv6DomainSearch(domainSearch string) func(*dhcpConfigs) {
+	return func(configs *dhcpConfigs) {
+		if configs.V6 == nil {
+			return
+		}
+		configs.V6.Options["domain_search"] = domainSearch
+	}
+}
+
+func WithIPv4ClasslessRoute(prefix, nexthop string) func(*dhcpConfigs) {
+	return func(configs *dhcpConfigs) {
+		if configs.V4 == nil {
+			return
+		}
+		classlessStaticRoutes := splitOVNSet(configs.V4.Options["classless_static_routes"])
+		classlessStaticRoutes = append(classlessStaticRoutes, prefix, nexthop)
+		configs.V4.Options["classless_static_routes"] = joinOVNSet(classlessStaticRoutes)
 	}
 }
 
@@ -196,4 +235,24 @@ func DeleteDHCPOptions(nbClient libovsdbclient.Client, pod *corev1.Pod) error {
 		return err
 	}
 	return nil
+}
+
+// splitOVNSet: "{a,b, c}" -> []string{"a", "b", "c"}
+func splitOVNSet(s string) []string {
+	s = strings.TrimSpace(s)
+	s = strings.TrimPrefix(s, "{")
+	s = strings.TrimSuffix(s, "}")
+	if strings.TrimSpace(s) == "" {
+		return nil
+	}
+	parts := strings.Split(s, ",")
+	for i := range parts {
+		parts[i] = strings.TrimSpace(parts[i])
+	}
+	return parts
+}
+
+// joinOVNSet: []string{"a", "b", "c"} -> "{a,b,c}"
+func joinOVNSet(items []string) string {
+	return "{" + strings.Join(items, ",") + "}"
 }
