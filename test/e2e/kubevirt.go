@@ -1827,6 +1827,30 @@ vtysh -c "show ipv6 nd ra-interfaces"
 					asHostCIDRs([]string{gatewayIPv4CIDR, gatewayIPv6CIDR}))
 				cudn.Spec.Network.Localnet.DefaultGatewayIPs = []udnv1.IP{udnv1.IP(gatewayIPv4)}
 
+				cudn.Spec.Network.Localnet.DNSServers = []udnv1.IP{
+					"8.8.8.8",
+					"8.8.4.4",
+					"2001:4860:4860::8888",
+					"2001:4860:4860::8844",
+				}
+
+				cudn.Spec.Network.Localnet.NTP = "pool.ntp.org"
+				cudn.Spec.Network.Localnet.SearchDomains = []string{
+					"sslip.io",
+					"ovn.org",
+				}
+
+				cudn.Spec.Network.Localnet.Routes = []udnv1.Route{
+					{
+						Prefix:  "20.100.0.0/24",
+						NextHop: udnv1.IP(gatewayIPv4),
+					},
+					{
+						Prefix:  "10.111.222.0/24",
+						NextHop: udnv1.IP(gatewayIPv4),
+					},
+				}
+
 			}
 			createCUDN(ctx, cudn)
 
@@ -1967,6 +1991,9 @@ ip route add %[3]s via %[4]s
 				WithTimeout(5*time.Second).
 				WithPolling(time.Second).
 				Should(ConsistOf(expectedAddresesAtGuest), step)
+
+			By("Force one hour sleep")
+			time.Sleep(time.Hour)
 
 			step = by(vmi.Name, fmt.Sprintf("Check east/west traffic before %s %s", td.resource.description, td.test.description))
 			Expect(startEastWestIperfTraffic(vmi, testPodsIPs, step)).To(Succeed(), step)
